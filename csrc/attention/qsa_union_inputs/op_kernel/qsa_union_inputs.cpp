@@ -686,10 +686,22 @@ private:
             }
             const int32_t block = visible / static_cast<int32_t>(BLOCK_Y);
             uint32_t destination = rank + count;
-            for (uint32_t index = 0; index < rank; ++index) {
-                if (union_blocks.GetValue(index) == block) {
-                    destination = index;
-                    break;
+            // union_blocks is strictly ordered. Reject out-of-range tails,
+            // then locate any existing block in logarithmic scalar work.
+            if (rank > 0 && block >= union_blocks.GetValue(0) &&
+                block <= union_blocks.GetValue(rank - 1)) {
+                uint32_t left = 0;
+                uint32_t right = rank;
+                while (left < right) {
+                    const uint32_t middle = left + (right - left) / 2;
+                    if (union_blocks.GetValue(middle) < block) {
+                        left = middle + 1;
+                    } else {
+                        right = middle;
+                    }
+                }
+                if (left < rank && union_blocks.GetValue(left) == block) {
+                    destination = left;
                 }
             }
             if (destination == rank + count) {

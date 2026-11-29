@@ -1,0 +1,4 @@
+pr: 3
+entries:
+  - category: performance
+    text: Qwen QSA Union prefill on A3 avoids scanning every selected block for each partial tail, reducing input preparation overhead when tails fall after the selected full blocks.
