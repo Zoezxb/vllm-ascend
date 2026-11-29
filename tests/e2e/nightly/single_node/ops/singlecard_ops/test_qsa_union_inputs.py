@@ -99,6 +99,31 @@ def test_union_tail_merges_with_another_lane_full_group():
     ]
 
 
+@pytest.mark.parametrize("full_blocks", [[], [4], [2, 4, 6]])
+@pytest.mark.parametrize("tail_block", [0, 2, 3, 4, 5, 6, 7])
+@pytest.mark.parametrize("residual", [1, 3])
+def test_union_tail_lookup_boundaries(full_blocks, tail_block, residual):
+    # The first lane contributes only a tail. The second supplies the sorted
+    # full union, exercising empty/singleton unions, endpoint hits and gaps.
+    compact = torch.full((2, 10), -1, dtype=torch.int32)
+    compact[1, : len(full_blocks)] = torch.tensor(full_blocks, dtype=torch.int32)
+    visible = torch.tensor([tail_block * 4 + residual, 32], dtype=torch.int32)
+    row_map = torch.tensor([[0, 1, -1, -1, -1, -1, -1, -1]], dtype=torch.int32)
+    expected_blocks = sorted(set(full_blocks) | {tail_block})
+    indices = torch.full((1, 1, 64), -1, dtype=torch.int32)
+    indices[0, 0, : len(expected_blocks)] = torch.tensor(expected_blocks, dtype=torch.int32)
+    mask = torch.zeros((1, 1, 64, 4), dtype=torch.int32)
+    for index, block in enumerate(expected_blocks):
+        if block in full_blocks:
+            mask[0, 0, index] = 2
+        if block == tail_block:
+            mask[0, 0, index, :residual] |= 1
+    expected = (indices, torch.tensor([[len(expected_blocks)]], dtype=torch.int32), mask.flatten(2))
+    actual = torch.ops._C_ascend.qsa_union_inputs(compact.npu(), visible.npu(), row_map.npu())
+    for output, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
+
+
 def test_union_unmatched_tail_is_merged_in_block_order():
     compact = torch.full((8, 515), -1, dtype=torch.int32)
     compact[:7, :512] = torch.arange(512)
