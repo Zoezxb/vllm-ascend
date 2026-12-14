@@ -10,7 +10,9 @@ entries:
   - category: performance
     text: >-
       Added optional AllGather dispatch for large Qwen4 W4A8 prefill batches
-      on A3 with TP2, DP2 and sequence parallelism. Set
+      on A3 with sequence parallelism. The dispatcher checks the current EP
+      layout and supports graph-enabled models with uncaptured prefill steps,
+      including FULL_DECODE_ONLY. Set
       enable_moe_allgather_dispatch to true in the additional configuration
       to send each quantized token once before expanding its expert routes.
       Expert results still return through AllToAllV for the original weighted

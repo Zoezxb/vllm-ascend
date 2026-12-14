@@ -15,12 +15,14 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import numpy as np
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context as afc
@@ -1140,29 +1142,30 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
             return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
         )
 
-    def _hybrid_setup(self):
-        self.mock_ep_size_prop.return_value = 4
-        self.mock_ep_rank_prop.return_value = 2
+    def _hybrid_setup(self, tp=2, dp=2, *, eager=True):
+        ep = tp * dp
+        self.mock_ep_size_prop.return_value = ep
+        self.mock_ep_rank_prop.return_value = ep - 2
         config = SimpleNamespace(
-            model_config=SimpleNamespace(enforce_eager=True),
+            model_config=SimpleNamespace(enforce_eager=eager),
             lora_config=None,
             parallel_config=SimpleNamespace(
-                tensor_parallel_size=2, data_parallel_size=2, prefill_context_parallel_size=1, enable_eplb=False
+                tensor_parallel_size=tp, data_parallel_size=dp, prefill_context_parallel_size=1, enable_eplb=False
             ),
         )
         context = SimpleNamespace(
-            max_tokens_across_dp=1025, is_draft_model=False, draft_moe_comm_types=None, capturing=False
+            max_tokens_across_dp=2049, is_draft_model=False, draft_moe_comm_types=None, capturing=False
         )
         # The smaller DP shard is still part of all collectives.
         metadata = MagicMock()
-        metadata.get_chunk_sizes_across_dp_rank.return_value = [513, 513, 1, 1]
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [1025] * (ep - tp) + [1] * tp
         module = "vllm_ascend.ops.fused_moe.token_dispatcher"
         for name, value in (
             ("get_current_vllm_config", config),
             ("get_ascend_config", SimpleNamespace(enable_moe_allgather_dispatch=True)),
             ("get_current_hardware_profile", get_hardware_profile(AscendDeviceType.A3)),
-            ("get_forward_context", SimpleNamespace(dp_metadata=metadata)),
-            ("get_ep_group", SimpleNamespace(world_size=4)),
+            ("get_forward_context", SimpleNamespace(dp_metadata=metadata, cudagraph_runtime_mode=CUDAGraphMode.NONE)),
+            ("get_ep_group", SimpleNamespace(world_size=ep)),
         ):
             patcher = patch(f"{module}.{name}", return_value=value)
             patcher.start()
@@ -1171,7 +1174,7 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         extra.start()
         self.addCleanup(extra.stop)
         dispatcher = TokenDispatcherWithAll2AllV(
-            top_k=10, num_experts=512, num_local_experts=128, is_sequence_parallel=True
+            top_k=10, num_experts=512, num_local_experts=512 // ep, is_sequence_parallel=True
         )
         inputs = build_token_dispatch_input_fixture(
             hidden_states=torch.zeros(1, 2560, dtype=torch.bfloat16),
@@ -1194,12 +1197,64 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
                 self.assertFalse(dispatcher._can_gather_dispatch(inputs))
         with patch.object(dispatcher, "lora_context", object()):
             self.assertFalse(dispatcher._can_gather_dispatch(inputs))
-        for sizes in (None, [513, 513, 0, 0], [513, 512, 1, 1]):
+        for sizes in (None, [1025, 1025, 0, 0], [1025, 1024, 1, 1]):
             metadata.get_chunk_sizes_across_dp_rank.return_value = sizes
             self.assertFalse(dispatcher._can_gather_dispatch(inputs))
-        metadata.get_chunk_sizes_across_dp_rank.return_value = [513, 513, 2, 2]
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [1025, 1025, 2, 2]
         with self.assertRaisesRegex(ValueError, "sequence-parallel layout"):
             dispatcher._can_gather_dispatch(inputs)
+
+    def test_hybrid_uses_current_step_mode(self):
+        dispatcher, inputs, _, context, _ = self._hybrid_setup(eager=False)
+        self.assertTrue(dispatcher._hybrid_dispatch)
+        self.assertTrue(dispatcher._can_gather_dispatch(inputs))
+        with patch.object(context, "capturing", True):
+            self.assertFalse(dispatcher._can_gather_dispatch(inputs))
+        module = "vllm_ascend.ops.fused_moe.token_dispatcher"
+        for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+            with self.subTest(mode=mode), patch(f"{module}.get_forward_context") as forward:
+                forward.return_value.cudagraph_runtime_mode = mode
+                self.assertFalse(dispatcher._can_gather_dispatch(inputs))
+
+    def test_hybrid_uses_entire_tp_group(self):
+        dispatcher, inputs, _, context, metadata = self._hybrid_setup(tp=4, dp=2)
+        context.max_tokens_across_dp = 8192
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [2048] * 4 + [1] * 4
+        self.assertTrue(dispatcher._can_gather_dispatch(inputs))
+        # Pairwise checks would miss a malformed TP4 shard.
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [2048, 2048, 1536, 1536, 1, 1, 1, 1]
+        self.assertFalse(dispatcher._can_gather_dispatch(inputs))
+
+    def test_hybrid_multiple_dp_groups(self):
+        dispatcher, inputs, _, context, metadata = self._hybrid_setup(tp=2, dp=4, eager=False)
+        context.max_tokens_across_dp = 4096
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [2048, 2048, 512, 512, 512, 512, 1, 1]
+        self.assertTrue(dispatcher._can_gather_dispatch(inputs))
+
+    def test_hybrid_avoids_small_uneven_gathers(self):
+        dispatcher, inputs, _, context, metadata = self._hybrid_setup(tp=4, dp=2)
+        context.max_tokens_across_dp = 4096
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [1024] * 4 + [1] * 4
+        self.assertFalse(dispatcher._can_gather_dispatch(inputs))
+        context.max_tokens_across_dp = 4097
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [1025] * 4 + [1] * 4
+        self.assertTrue(dispatcher._can_gather_dispatch(inputs))
+
+    def test_hybrid_small_equal_shards_do_not_need_compaction(self):
+        dispatcher, inputs, _, context, metadata = self._hybrid_setup()
+        context.max_tokens_across_dp = 1025
+        metadata.get_chunk_sizes_across_dp_rank.return_value = [513] * 4
+        inputs = replace(
+            inputs,
+            hidden_states=inputs.hidden_states.expand(513, -1),
+            topk_ids=inputs.topk_ids.expand(513, -1),
+            topk_weights=inputs.topk_weights.expand(513, -1),
+        )
+        self.assertTrue(dispatcher._can_gather_dispatch(inputs))
+
+    def test_hybrid_avoids_increasing_replication(self):
+        dispatcher, _, _, _, _ = self._hybrid_setup(tp=4, dp=4)
+        self.assertFalse(dispatcher._hybrid_dispatch)
 
     def test_hybrid_dispatch_preserves_return_permutations_and_splits(self):
         dispatcher, inputs, _, _, _ = self._hybrid_setup()

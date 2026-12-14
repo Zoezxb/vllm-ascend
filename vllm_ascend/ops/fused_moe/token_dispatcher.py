@@ -25,7 +25,7 @@ from typing import Generic
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config
+from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
@@ -58,10 +58,7 @@ from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_acr
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 
-# Limit hybrid dispatch to the validated A3 prefill layout.
-_HYBRID_TP_SIZE = 2
-_HYBRID_DP_SIZE = 2
-_HYBRID_EP_SIZE = _HYBRID_TP_SIZE * _HYBRID_DP_SIZE
+# Model and quantization constraints are independent of the EP layout.
 _HYBRID_EXPERTS = 512
 _HYBRID_TOP_K = 10
 _HYBRID_HIDDEN_SIZE = 2560
@@ -504,6 +501,8 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         super().__init__(**kwargs)
         self.num_local_experts = kwargs.get("num_local_experts", 0)
         self._hybrid_dispatch = kwargs.get("is_sequence_parallel", False) and self._supports_hybrid_dispatch()
+        if self._hybrid_dispatch:
+            self._hybrid_tp_size = get_current_vllm_config().parallel_config.tensor_parallel_size
         self._input_splits_staging: torch.Tensor | None = None
         self._output_splits_staging: torch.Tensor | None = None
         self._splits_copy_done: torch.npu.Event | None = None
@@ -537,13 +536,13 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         parallel = config.parallel_config
         return (
             get_current_hardware_profile().moe_comm_policy == MoECommPolicy.FUSED_OR_CAPACITY
-            and config.model_config.enforce_eager
             and config.lora_config is None
             and not parallel.enable_eplb
-            and parallel.tensor_parallel_size == _HYBRID_TP_SIZE
-            and parallel.data_parallel_size == _HYBRID_DP_SIZE
             and parallel.prefill_context_parallel_size == 1
-            and self.ep_size == _HYBRID_EP_SIZE
+            # Gathering one copy per EP rank must beat expanding Top-K.
+            and 1 < self.ep_size < self.top_k
+            and self.ep_size == parallel.tensor_parallel_size * parallel.data_parallel_size
+            and self.num_local_experts > 1
             and self.num_experts == _HYBRID_EXPERTS
             and self.num_local_experts * self.ep_size == self.num_experts
             and self.top_k == _HYBRID_TOP_K
@@ -570,11 +569,25 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         # ops.__init__ imports fused_moe before registering custom ops.
         from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
 
+        # The AllToAllV return path still needs this step's host-side split
+        # sizes. Decode-only graphs can run long prefills outside the graph.
+        context = get_forward_context()
+        if context.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            return False
+
         # Every EP rank must select the same collectives. Test the shared SP
         # layout, never the number of tokens on this rank. Unequal DP shards
-        # are valid, including a single token padded across both TP ranks.
-        sizes = _get_ep_local_sizes(get_forward_context().dp_metadata, get_ep_group())
-        if not sizes or len(sizes) != _HYBRID_EP_SIZE or min(sizes) <= 0 or sizes[::2] != sizes[1::2]:
+        # are valid, including a single token padded across the TP group.
+        sizes = _get_ep_local_sizes(context.dp_metadata, get_ep_group())
+        if not sizes or len(sizes) != self.ep_size or min(sizes) <= 0:
+            return False
+        tp = self._hybrid_tp_size
+        if any(size != sizes[i - i % tp] for i, size in enumerate(sizes)):
+            return False
+        # Uneven gathers compact the padded inputs twice. On A3 the
+        # extra copies outweigh the savings on small physical SP shards.
+        largest = max(sizes)
+        if min(sizes) != largest and largest <= _HYBRID_TOKEN_THRESHOLD:
             return False
         # The histogram counts physical SP rows. A stale layout would silently
         # drop or insert routes on gather. Never switch collectives locally.
