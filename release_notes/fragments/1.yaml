@@ -1,0 +1,12 @@
+pr: 1
+entries:
+  - category: feature
+    text: >-
+      `EMoonCakeStoreConnector` now returns image placeholder metadata so
+      compatible proxies can avoid sending the original images to downstream
+      workers.
+  - category: config
+    text: >-
+      The consumer still waits up to one second by default for each missing
+      encoder feature. Set `ec_connector_extra_config.wait_timeout_s` to a
+      positive number of seconds to change this polling timeout.
