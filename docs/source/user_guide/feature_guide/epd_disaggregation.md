@@ -739,6 +739,31 @@ and [Ascend EPD example](https://github.com/vllm-project/vllm-ascend/tree/main/e
 Those examples are separate deployment paths; do not assume their proxy flags
 implement this guide's Mooncake EC routing contract.
 
+## Mooncake Store encoder transfer
+
+With `EMoonCakeStoreConnector`, the encoder publishes features by hash.
+The producer scheduler returns `ec_transfer_params` with the modality, all
+matching item indices and available placeholder metadata for each hash.
+A compatible proxy can replace raw media with these references. Keep the
+original media when the model requires metadata that is missing.
+
+The response may arrive before publication completes. On the prefill service,
+set `ec_connector_extra_config.wait_timeout_s` to adjust how long the worker
+polls for each missing feature. It accepts a finite positive number of seconds
+and defaults to 1. For example, to wait up to 10 seconds per feature, use
+
+```json
+{
+  "ec_connector": "EMoonCakeStoreConnector",
+  "ec_role": "ec_consumer",
+  "ec_connector_extra_config": {"wait_timeout_s": 10}
+}
+```
+
+This setting bounds the polling loop. It does not interrupt an in-flight Store
+call or set a timeout for the entire request. Successful per-feature uploads
+and downloads are logged at DEBUG. Transfer failures remain at ERROR.
+
 ## Related guides
 
 - [Upstream ECMooncakeConnector documentation PR #59196](https://github.com/vllm-project/vllm/pull/59196)

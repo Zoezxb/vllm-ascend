@@ -36,7 +36,7 @@ class EMooncakeBackend(MooncakeBackend):
             status = self.store.put_from(key, addr, size)
             if status != 0:
                 raise RuntimeError(f"EC Store put_from failed with status {status}")
-            logger.info("EC Store uploaded %d bytes for %s", size, key)
+            logger.debug("EC Store uploaded %d bytes for %s", size, key)
         except Exception as err:
             logger.error("Failed to put tensor into Mooncake Store: %s", err)
             raise
@@ -47,7 +47,7 @@ class EMooncakeBackend(MooncakeBackend):
             received = self.store.get_into(key, addr, size)
             if received != size:
                 raise RuntimeError(f"EC Store expected {size} bytes, received {received}")
-            logger.info("EC Store downloaded %d bytes for %s", size, key)
+            logger.debug("EC Store downloaded %d bytes for %s", size, key)
         except Exception as err:
             logger.error("Failed to get tensor from Mooncake Store: %s", err)
             raise

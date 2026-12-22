@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 import queue
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
@@ -17,6 +18,7 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
     MMMeta,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver, collect_ec_item_metadata
 from vllm.logger import logger
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 ALIGNMENT = 2 * 1024 * 1024
-WAIT_TIME = 1
+DEFAULT_WAIT_TIMEOUT_S = 1.0
 
 
 class EMoonCakeStoreConnector(ECConnectorBase):
@@ -34,22 +36,35 @@ class EMoonCakeStoreConnector(ECConnectorBase):
 
     def __init__(self, vllm_config: "VllmConfig", role: ECConnectorRole):
         super().__init__(vllm_config=vllm_config, role=role)
+        self._metadata_resolver = (
+            PlaceholderMetadataResolver(vllm_config.model_config)
+            if self.is_producer and role == ECConnectorRole.SCHEDULER
+            else None
+        )
+
         # req_id -> index
         self._mm_datas_need_loads: dict[str, int] = {}
         transfer_config = vllm_config.ec_transfer_config
         if transfer_config is None:
             raise ValueError("ec_transfer_config must be set for ECConnectorBase")
 
+        ec_extra_config = transfer_config.ec_connector_extra_config or {}
+        timeout_s = ec_extra_config.get("wait_timeout_s", DEFAULT_WAIT_TIMEOUT_S)
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            raise ValueError("wait_timeout_s must be a finite positive number of seconds")
+        self._wait_timeout_s = float(timeout_s)
+
         parallel_config = vllm_config.parallel_config
         self.ec_store = EMooncakeBackend(parallel_config)
 
         if role != ECConnectorRole.SCHEDULER:
-            ec_extra_config = getattr(transfer_config, "ec_connector_extra_config", {})
             self.thread_executor = ThreadPoolExecutor(max_workers=getattr(transfer_config, "max_workers", 8) or 8)
-            if ec_extra_config:
-                self.aligned_tensor_size = ec_extra_config.get("aligned_tensor_size", 100)
-            else:
-                self.aligned_tensor_size = 100
+            self.aligned_tensor_size = ec_extra_config.get("aligned_tensor_size", 100)
 
             if transfer_config.ec_role == "ec_producer":
                 self.send_queue = queue.Queue[tuple[str, torch.Tensor]]()
@@ -87,6 +102,17 @@ class EMoonCakeStoreConnector(ECConnectorBase):
 
         return aligned_tensor, pad_tensor
 
+    def _wait_for_cache(self, mm_hash: str) -> None:
+        """Wait for this feature to be published, independently of earlier features."""
+        deadline = time.monotonic() + self._wait_timeout_s
+        while not self.ec_store.exist_single(mm_hash):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Mooncake Store feature {mm_hash} unavailable after {self._wait_timeout_s:g} seconds"
+                )
+            time.sleep(min(0.005, remaining))
+
     def start_load_caches(self, encoder_cache, **kwargs) -> None:
         """
         Start loading the cache from the connector into vLLM's encoder cache.
@@ -112,16 +138,7 @@ class EMoonCakeStoreConnector(ECConnectorBase):
             if mm_data.mm_hash in encoder_cache:
                 continue
 
-            start_time = time.perf_counter()
-            while True:
-                if time.perf_counter() - start_time > WAIT_TIME:
-                    raise TimeoutError(
-                        f"Can not find the mm_hash {mm_data.mm_hash} in the Mooncake store after {WAIT_TIME} seconds"
-                    )
-                if self.ec_store.exist_single(mm_data.mm_hash):
-                    break
-
-                time.sleep(0.005)
+            self._wait_for_cache(mm_data.mm_hash)
 
             try:
                 tensor_info = self.ec_store.get_tensor_info(mm_data.mm_hash + "_info")
@@ -138,15 +155,17 @@ class EMoonCakeStoreConnector(ECConnectorBase):
                 self.ec_store.get_tensor_single(mm_data.mm_hash, self.aligned_tensor.data_ptr(), tensor_bytes)
                 tensor.copy_(self.aligned_tensor.view(-1)[: tensor.numel()].view(tensor_shape), non_blocking=False)
                 encoder_cache[mm_data.mm_hash] = tensor
-                logger.debug(
-                    "Get tensor from store %s copy tensor %s",
-                    self.aligned_tensor.view(-1)[: tensor.numel()].view(tensor_shape),
-                    tensor,
-                )
 
             except Exception as e:
                 logger.error("Failed to get tensor %s from store: %s", mm_data.mm_hash, e)
                 raise
+
+    def request_finished(self, request: "Request") -> tuple[bool, dict[str, Any] | None]:
+        """Return placeholder metadata for proxy rewriting while publication can still be in flight."""
+        if self._metadata_resolver is None or not request.mm_features:
+            return False, None
+        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+        return False, items or None
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
         """
@@ -235,12 +254,6 @@ class EMoonCakeStoreConnector(ECConnectorBase):
 
                 if not self.ec_store.exist_single(feat_key):
                     self.ec_store.put_tensor_single(feat_key, self.aligned_tensor.data_ptr(), tensor_bytes)
-                logger.debug(
-                    "Send feat key %s tensor %s, aligned_tensor %s",
-                    feat_key,
-                    tensor,
-                    self.aligned_tensor.view(-1)[: tensor.numel()].view(tensor.shape),
-                )
                 self.send_queue.task_done()
 
             except Exception as e:
